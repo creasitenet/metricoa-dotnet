@@ -1,0 +1,9 @@
+bin/
+obj/
+*.nupkg
+*.snupkg
+artifacts/
+TestResults/
+.vs/
+*.user
+.DS_Store

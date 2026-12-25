@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Metricoa</RootNamespace>
+    <AssemblyName>Creasitenet.Metricoa</AssemblyName>
+    <PackageId>Creasitenet.Metricoa</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Edouard Boissel</Authors>
+    <Description>Small C# / .NET client for Metricoa: buffer product events and deliver them in batches to POST /v1/batch.</Description>
+    <PackageProjectUrl>https://github.com/creasitenet/metricoa-dotnet</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/creasitenet/metricoa-dotnet</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>metricoa;analytics;events;dotnet;csharp</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../README.md" Pack="true" PackagePath="/" />
+    <None Include="../LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+</Project>
