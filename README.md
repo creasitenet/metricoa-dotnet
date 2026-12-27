@@ -5,10 +5,8 @@ batches to `POST /v1/batch`, and never let a slow collector break the host
 application.
 
 [GitHub](https://github.com/creasitenet/metricoa-dotnet) ·
-[Issues](https://github.com/creasitenet/metricoa-dotnet/issues)
-
-> The package id is `Creasitenet.Metricoa`; NuGet publication for `v0.1.1` is
-> pending.
+[Issues](https://github.com/creasitenet/metricoa-dotnet/issues) ·
+[NuGet](https://www.nuget.org/packages/Creasitenet.Metricoa)
 
 ## Requirements
 
