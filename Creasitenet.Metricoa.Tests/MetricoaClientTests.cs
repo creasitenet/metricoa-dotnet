@@ -101,7 +101,7 @@ public sealed class MetricoaClientTests
         var request = Assert.Single(handler.Requests);
         Assert.Equal("Bearer pk_test", request.Authorization);
         Assert.Equal("/v1/batch", request.Path);
-        Assert.Equal("metricoa-dotnet/0.1.0", request.UserAgent);
+        Assert.Equal("metricoa-dotnet/0.1.1", request.UserAgent);
         Assert.Equal(0, client.Pending);
 
         using var document = JsonDocument.Parse(request.Body);
@@ -283,7 +283,7 @@ public sealed class MetricoaClientTests
     }
 
     [Fact]
-    public async Task ValidatesUrlEventNameAndClosedState()
+    public async Task ValidatesUrlAndIgnoresInvalidOrClosedTracking()
     {
         Assert.Throws<ArgumentException>(() => new MetricoaClient(new MetricoaOptions
         {
@@ -291,16 +291,58 @@ public sealed class MetricoaClientTests
             Key = "pk_test",
         }));
 
-        var (client, _, http) = CreateClient();
+        var errors = new List<Exception>();
+        var (client, handler, http) = CreateClient(options => options.OnError = errors.Add);
         using var httpScope = http;
 
-        Assert.Throws<ArgumentException>(() => { _ = client.TrackAsync(" "); });
-        Assert.Throws<ArgumentException>(() => { _ = client.TrackAsync(new string('a', 129)); });
+        client.Track(" ");
+        client.Track(new string('a', 129));
+
+        Assert.Equal(2, errors.Count);
+        Assert.All(errors, exception => Assert.IsType<ArgumentException>(exception));
+        Assert.Equal(0, client.Pending);
 
         await client.DisposeAsync();
+        client.Track("signup");
 
-        Assert.Throws<ObjectDisposedException>(() => { _ = client.TrackAsync("signup"); });
         await Assert.ThrowsAsync<ObjectDisposedException>(() => client.FlushAsync());
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task DefaultServiceEnvironmentChannelAndTagsAreApplied()
+    {
+        var (client, handler, http) = CreateClient(options =>
+        {
+            options.Service = "cronago";
+            options.Environment = "production";
+            options.DefaultChannel = "product";
+            options.DefaultTags = new Dictionary<string, string> { ["app"] = "cronago" };
+        });
+        using var httpScope = http;
+        await using var clientScope = client;
+
+        client.Track("user_registered", userId: "u_1");
+        client.Track(
+            "job_created",
+            userId: "u_1",
+            channel: "jobs",
+            tags: new Dictionary<string, string> { ["app"] = "override" });
+
+        await client.FlushAsync();
+
+        using var document = JsonDocument.Parse(Assert.Single(handler.Requests).Body);
+        var events = document.RootElement.GetProperty("events");
+
+        var first = events[0];
+        Assert.Equal("product", first.GetProperty("channel").GetString());
+        Assert.Equal("cronago", first.GetProperty("tags").GetProperty("service").GetString());
+        Assert.Equal("production", first.GetProperty("tags").GetProperty("environment").GetString());
+        Assert.Equal("cronago", first.GetProperty("tags").GetProperty("app").GetString());
+
+        var second = events[1];
+        Assert.Equal("jobs", second.GetProperty("channel").GetString());
+        Assert.Equal("override", second.GetProperty("tags").GetProperty("app").GetString());
     }
 
     [Fact]

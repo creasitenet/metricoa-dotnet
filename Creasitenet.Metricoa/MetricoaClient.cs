@@ -9,15 +9,15 @@ namespace Metricoa;
 /// <summary>
 /// Buffers product events and sends them in batches to Metricoa.
 ///
-/// Network failures never throw from <see cref="TrackAsync"/>: the batch is
+/// Network failures never throw from <see cref="Track"/>: the batch is
 /// retained in a bounded in-memory buffer and retried later. The buffer is
 /// process-local; events still pending when the process exits are lost.
 /// </summary>
-public sealed class MetricoaClient : IAsyncDisposable
+public sealed class MetricoaClient : IMetricoaClient
 {
     private const int DefaultBatchSize = 100;
     private const int DefaultMaxBuffer = 1000;
-    private const string UserAgent = "metricoa-dotnet/0.1.0";
+    private const string UserAgent = "metricoa-dotnet/0.1.1";
 
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan DefaultFlushInterval = TimeSpan.FromSeconds(5);
@@ -36,6 +36,10 @@ public sealed class MetricoaClient : IAsyncDisposable
     private readonly TimeSpan _timeout;
     private readonly HttpClient _httpClient;
     private readonly Action<Exception>? _onError;
+    private readonly string? _service;
+    private readonly string? _environment;
+    private readonly string? _defaultChannel;
+    private readonly Dictionary<string, string>? _defaultTags;
 
     private readonly object _gate = new();
     private List<EventPayload> _buffer = [];
@@ -51,7 +55,7 @@ public sealed class MetricoaClient : IAsyncDisposable
 
         var ingestUrl = options.IngestUrl?.Trim() ?? string.Empty;
         var key = options.Key?.Trim() ?? string.Empty;
-        _enabled = ingestUrl.Length > 0 && key.Length > 0;
+        _enabled = options.Enabled && ingestUrl.Length > 0 && key.Length > 0;
 
         if (_enabled)
         {
@@ -73,6 +77,12 @@ public sealed class MetricoaClient : IAsyncDisposable
         _timeout = options.Timeout > TimeSpan.Zero ? options.Timeout : DefaultTimeout;
         var flushInterval = options.FlushInterval > TimeSpan.Zero ? options.FlushInterval : DefaultFlushInterval;
         _onError = options.OnError;
+        _service = Optional(options.Service);
+        _environment = Optional(options.Environment);
+        _defaultChannel = Optional(options.DefaultChannel);
+        _defaultTags = options.DefaultTags is { Count: > 0 }
+            ? new Dictionary<string, string>(options.DefaultTags, StringComparer.Ordinal)
+            : null;
         _ownsHttpClient = options.HttpClient is null;
         _httpClient = options.HttpClient ?? new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 
@@ -98,9 +108,96 @@ public sealed class MetricoaClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// Buffers one event. Validation errors and cancellation are surfaced;
-    /// network failures belong to the background flusher.
+    /// Buffers one event without blocking or throwing. Invalid names and
+    /// tracking after disposal are reported through
+    /// <see cref="MetricoaOptions.OnError"/> and dropped; network failures
+    /// belong to the background flusher.
     /// </summary>
+    public void Track(
+        string eventName,
+        IReadOnlyDictionary<string, object?>? properties = null,
+        string? userId = null,
+        string? anonymousId = null,
+        string? sessionId = null,
+        string? channel = null,
+        string? level = null,
+        string? message = null,
+        IReadOnlyDictionary<string, string>? tags = null,
+        DateTimeOffset? timestamp = null,
+        string? eventId = null,
+        bool? notify = null)
+    {
+        if (!_enabled)
+        {
+            return;
+        }
+
+        var name = eventName?.Trim() ?? string.Empty;
+        if (name.Length == 0)
+        {
+            Report(new ArgumentException("metricoa: event is required.", nameof(eventName)));
+            return;
+        }
+
+        if (name.Length > 128)
+        {
+            Report(new ArgumentException("metricoa: event must be at most 128 characters.", nameof(eventName)));
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+        }
+
+        var payload = new EventPayload
+        {
+            Event = name,
+            EventId = Guid.TryParse(eventId, out _) ? eventId! : Guid.NewGuid().ToString(),
+            Timestamp = (timestamp ?? DateTimeOffset.UtcNow)
+                .ToUniversalTime()
+                .ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+            UserId = Optional(userId),
+            AnonymousId = Optional(anonymousId),
+            SessionId = Optional(sessionId),
+            Channel = Optional(channel) ?? _defaultChannel,
+            Level = Optional(level),
+            Message = Optional(message),
+            Tags = BuildTags(tags),
+            Properties = properties is { Count: > 0 }
+                ? new Dictionary<string, object?>(properties)
+                : [],
+            Notify = notify,
+        };
+
+        var shouldFlush = false;
+
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_buffer.Count >= _maxBuffer)
+            {
+                _buffer.RemoveRange(0, _buffer.Count - _maxBuffer + 1);
+            }
+
+            _buffer.Add(payload);
+            shouldFlush = _buffer.Count >= _batchSize;
+        }
+
+        if (shouldFlush)
+        {
+            SignalFlush();
+        }
+    }
+
+    /// <summary>Async-compatible wrapper around <see cref="Track"/>.</summary>
     public Task TrackAsync(
         string eventName,
         IReadOnlyDictionary<string, object?>? properties = null,
@@ -116,63 +213,20 @@ public sealed class MetricoaClient : IAsyncDisposable
         bool? notify = null,
         CancellationToken cancellationToken = default)
     {
-        if (!_enabled)
-        {
-            return Task.CompletedTask;
-        }
-
         cancellationToken.ThrowIfCancellationRequested();
-
-        var name = eventName?.Trim() ?? string.Empty;
-        if (name.Length == 0)
-        {
-            throw new ArgumentException("metricoa: event is required.", nameof(eventName));
-        }
-
-        if (name.Length > 128)
-        {
-            throw new ArgumentException("metricoa: event must be at most 128 characters.", nameof(eventName));
-        }
-
-        var payload = new EventPayload
-        {
-            Event = name,
-            EventId = Guid.TryParse(eventId, out _) ? eventId! : Guid.NewGuid().ToString(),
-            Timestamp = (timestamp ?? DateTimeOffset.UtcNow)
-                .ToUniversalTime()
-                .ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
-            UserId = Optional(userId),
-            AnonymousId = Optional(anonymousId),
-            SessionId = Optional(sessionId),
-            Channel = Optional(channel),
-            Level = Optional(level),
-            Message = Optional(message),
-            Tags = tags is { Count: > 0 } ? new Dictionary<string, string>(tags) : null,
-            Properties = properties is { Count: > 0 }
-                ? new Dictionary<string, object?>(properties)
-                : [],
-            Notify = notify,
-        };
-
-        var shouldFlush = false;
-
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (_buffer.Count >= _maxBuffer)
-            {
-                _buffer.RemoveRange(0, _buffer.Count - _maxBuffer + 1);
-            }
-
-            _buffer.Add(payload);
-            shouldFlush = _buffer.Count >= _batchSize;
-        }
-
-        if (shouldFlush)
-        {
-            SignalFlush();
-        }
+        Track(
+            eventName,
+            properties,
+            userId,
+            anonymousId,
+            sessionId,
+            channel,
+            level,
+            message,
+            tags,
+            timestamp,
+            eventId,
+            notify);
 
         return Task.CompletedTask;
     }
@@ -234,7 +288,7 @@ public sealed class MetricoaClient : IAsyncDisposable
             }
             catch (Exception exception)
             {
-                _onError?.Invoke(exception);
+                Report(exception);
             }
         }
 
@@ -271,7 +325,7 @@ public sealed class MetricoaClient : IAsyncDisposable
             }
             catch (Exception exception)
             {
-                _onError?.Invoke(exception);
+                Report(exception);
             }
         }
     }
@@ -399,6 +453,49 @@ public sealed class MetricoaClient : IAsyncDisposable
                     response.StatusCode == 0 ? null : response.StatusCode
                 );
             }
+        }
+    }
+
+    private Dictionary<string, string>? BuildTags(IReadOnlyDictionary<string, string>? tags)
+    {
+        if (_defaultTags is null && _service is null && _environment is null && tags is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        if (_defaultTags is not null)
+        {
+            foreach (var (key, value) in _defaultTags)
+            {
+                merged[key] = value;
+            }
+        }
+
+        if (_service is not null) merged["service"] = _service;
+        if (_environment is not null) merged["environment"] = _environment;
+
+        if (tags is not null)
+        {
+            foreach (var (key, value) in tags)
+            {
+                merged[key] = value;
+            }
+        }
+
+        return merged.Count == 0 ? null : merged;
+    }
+
+    private void Report(Exception exception)
+    {
+        try
+        {
+            _onError?.Invoke(exception);
+        }
+        catch
+        {
+            // A failing error callback must never break event tracking.
         }
     }
 

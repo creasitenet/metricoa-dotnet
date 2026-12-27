@@ -7,34 +7,91 @@ application.
 [GitHub](https://github.com/creasitenet/metricoa-dotnet) ·
 [Issues](https://github.com/creasitenet/metricoa-dotnet/issues)
 
-> The package id is `Creasitenet.Metricoa`; NuGet publication for `v0.1.0` is
+> The package id is `Creasitenet.Metricoa`; NuGet publication for `v0.1.1` is
 > pending.
 
 ## Requirements
 
 - .NET 10
-- No external dependencies
+- `Microsoft.Extensions.Configuration.Abstractions`,
+  `Microsoft.Extensions.DependencyInjection.Abstractions` and
+  `Microsoft.Extensions.Logging.Abstractions` (standard ASP.NET Core / .NET
+  hosting abstractions, already present in most applications)
 
 ## Installation
 
 ```bash
-dotnet add package Creasitenet.Metricoa --version 0.1.0
+dotnet add package Creasitenet.Metricoa --version 0.1.1
 ```
 
-## Usage
+## Usage in ASP.NET Core or the .NET Generic Host
+
+```csharp
+using Metricoa;
+
+builder.Services.AddMetricoa(builder.Configuration);
+
+// In an endpoint, controller or service:
+public sealed class CheckoutService(IMetricoaClient metricoa)
+{
+    public void Paid(string userId)
+    {
+        metricoa.Track(
+            "order.paid",
+            new Dictionary<string, object?> { ["amount"] = 99, ["currency"] = "EUR" },
+            userId: userId,
+            channel: "orders");
+    }
+}
+```
+
+`AddMetricoa` reads the `Metricoa` configuration section, then `METRICOA_*`
+environment variables:
+
+| Configuration key | Environment variable | Default |
+|---|---|---|
+| `Metricoa:Enabled` | `METRICOA_ENABLED` | `true` |
+| `Metricoa:Url` | `METRICOA_URL` | `https://metricoa.com` |
+| `Metricoa:Key` | `METRICOA_KEY` | empty → no-op |
+| `Metricoa:Service` | `METRICOA_SERVICE` | empty |
+| `Metricoa:Environment` | `METRICOA_ENVIRONMENT` | empty |
+| `Metricoa:DefaultChannel` | `METRICOA_DEFAULT_CHANNEL` | empty |
+| `Metricoa:BatchSize` | `METRICOA_BATCH_SIZE` | `100` |
+| `Metricoa:TimeoutSeconds` | `METRICOA_TIMEOUT_SECONDS` | `2` |
+| `Metricoa:MaxBuffer` | `METRICOA_MAX_BUFFER` | `1000` |
+| `Metricoa:FlushIntervalSeconds` | `METRICOA_FLUSH_INTERVAL_SECONDS` | `5` |
+
+`Service` and `Environment` are added as tags on every event. The client is
+registered as a singleton (`IMetricoaClient` and `MetricoaClient`), starts its
+background loop with the host and flushes pending events when the host is
+disposed. Delivery failures are logged through `ILoggerFactory` when
+available; an event call never fails a request.
+
+If `Metricoa:Key` is empty or `Metricoa:Enabled=false`, the client is a no-op.
+Local and test environments are therefore safe by default.
+
+## Usage without a host
 
 ```csharp
 using Metricoa;
 
 var options = new MetricoaOptions
 {
-    IngestUrl = Environment.GetEnvironmentVariable("METRICOA_URL"),
-    Key = Environment.GetEnvironmentVariable("METRICOA_KEY"),
+    IngestUrl = "https://metricoa.com",
+    Key = "pk_live_...",
+    Service = "cronago",
+    Environment = "production",
+    BatchSize = 100,                      // default
+    Timeout = TimeSpan.FromSeconds(2),    // default
+    MaxBuffer = 1000,                     // default
+    FlushInterval = TimeSpan.FromSeconds(5), // default
+    // HttpClient = customClient,
+    // OnError = exception => logger.LogWarning(exception, "metricoa flush failed"),
 };
 
 await using var client = new MetricoaClient(options);
 
-await client.TrackAsync(
+client.Track(
     "order.paid",
     new Dictionary<string, object?> { ["amount"] = 99, ["currency"] = "EUR" },
     userId: "u_123",
@@ -43,36 +100,10 @@ await client.TrackAsync(
 await client.FlushAsync();
 ```
 
-If `IngestUrl` or `Key` is empty, the client is a no-op. Local and test
-environments are therefore safe by default.
-
-## Configuration
-
-```csharp
-var options = new MetricoaOptions
-{
-    IngestUrl = "https://metricoa.com",
-    Key = "pk_live_...",
-    BatchSize = 100,                      // default
-    Timeout = TimeSpan.FromSeconds(2),    // default
-    MaxBuffer = 1000,                     // default
-    FlushInterval = TimeSpan.FromSeconds(5), // default
-    // HttpClient = customClient,
-    // OnError = exception => logger.LogWarning(exception, "metricoa flush failed"),
-};
-```
-
-| Property | Default | Role |
-|---|---|---|
-| `BatchSize` | `100` | Flush trigger and HTTP batch size |
-| `Timeout` | `2s` | Per-batch HTTP timeout |
-| `MaxBuffer` | `1000` | Bounded retry buffer |
-| `FlushInterval` | `5s` | Background flush cadence |
-
 ## API
 
 ```csharp
-Task TrackAsync(string eventName,
+void Track(string eventName,
     IReadOnlyDictionary<string, object?>? properties = null,
     string? userId = null,
     string? anonymousId = null,
@@ -83,28 +114,32 @@ Task TrackAsync(string eventName,
     IReadOnlyDictionary<string, string>? tags = null,
     DateTimeOffset? timestamp = null,
     string? eventId = null,
-    bool? notify = null,
-    CancellationToken cancellationToken = default);
+    bool? notify = null);
 
+Task TrackAsync(/* same parameters */);
 Task FlushAsync(CancellationToken cancellationToken = default);
 ValueTask DisposeAsync();
 bool Enabled { get; }
 int Pending { get; }
 ```
 
+`Track` buffers an event without blocking or throwing. Invalid event names and
+tracking after disposal are reported through `OnError` and dropped; network
+failures belong to the background flusher. `TrackAsync` is a compatibility
+wrapper around `Track`.
+
 Events are buffered in memory and flushed:
 
 - when the buffer reaches `BatchSize`;
 - every `FlushInterval`;
 - on `FlushAsync()`;
-- on `DisposeAsync()` (`await using`).
+- on `DisposeAsync()` (`await using`) or host shutdown.
 
 `event_id` is generated client-side and kept stable only for that payload;
-pass `eventId` explicitly when retrying the same event. `TrackAsync` never
-performs a synchronous HTTP request. If the collector is unavailable, the
-batch is restored to the bounded buffer (oldest events are dropped when
-`MaxBuffer` is reached). Delivery is best-effort; this version has no
-persistent queue.
+pass `eventId` explicitly when retrying the same event. If the collector is
+unavailable, the batch is restored to the bounded buffer (oldest events are
+dropped when `MaxBuffer` is reached). Delivery is best-effort; this version
+has no persistent queue.
 
 ## Event shape
 
@@ -118,7 +153,7 @@ persistent queue.
   "level": "default",
   "message": "Order paid",
   "properties": { "amount": 99 },
-  "tags": { "plan": "pro" }
+  "tags": { "service": "cronago", "environment": "production", "plan": "pro" }
 }
 ```
 
